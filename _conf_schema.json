@@ -1,0 +1,68 @@
+{
+  "yayamb_api_url": {
+    "description": "YAYAMB 后端地址",
+    "type": "string",
+    "default": "http://host.docker.internal:3000",
+    "hint": "同机 Docker 部署一般填 http://host.docker.internal:3000，留空则禁用主动查询/控制指令"
+  },
+  "webhook_enabled": {
+    "description": "启用 Webhook 通知接收服务",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后在容器内监听 HTTP 回调，接收 YAYAMB 通知中心插件推送的群消息"
+  },
+  "webhook_host": {
+    "description": "Webhook 监听地址",
+    "type": "string",
+    "default": "0.0.0.0",
+    "hint": "Docker 内建议填 0.0.0.0，并在 docker compose 中仅映射至宿主机 127.0.0.1"
+  },
+  "webhook_port": {
+    "description": "Webhook 监听端口",
+    "type": "int",
+    "default": 8765,
+    "hint": "需与 YAYAMB 通知中心填写的回调端口一致"
+  },
+  "webhook_path": {
+    "description": "Webhook 回调路径",
+    "type": "string",
+    "default": "/yayamb/notify"
+  },
+  "webhook_secret": {
+    "description": "Webhook 共享密钥",
+    "type": "string",
+    "secret": true,
+    "default": "",
+    "hint": "与 YAYAMB 通知中心配置的 Authorization Bearer 密钥保持一致（强烈建议配置）"
+  },
+  "default_notify_group": {
+    "description": "默认通知 QQ 群号",
+    "type": "string",
+    "default": "",
+    "hint": "YAYAMB 未指定群号时推送至此群；可先在群内执行 /yb bindgroup admin 自动采集会话 UMO"
+  },
+  "admin_groups": {
+    "description": "管理群白名单（QQ 群号列表）",
+    "type": "list",
+    "default": [],
+    "hint": "允许接收平台告警并执行全部 /yb 指令的 QQ 群号"
+  },
+  "user_groups": {
+    "description": "普通用户群白名单（QQ 群号列表，预留扩展）",
+    "type": "list",
+    "default": [],
+    "hint": "允许成员绑定账号、查询与控制自己名下 Bot 的 QQ 群号"
+  },
+  "allow_private_chat": {
+    "description": "允许私聊使用 /yb 指令",
+    "type": "bool",
+    "default": true,
+    "hint": "允许用户在私聊中绑定配对码、查状态与控制自己的 Bot"
+  },
+  "command_cooldown_sec": {
+    "description": "控制类指令单用户冷却（秒）",
+    "type": "int",
+    "default": 3,
+    "hint": "防止群内高频连点 start/stop/say 刷屏"
+  }
+}

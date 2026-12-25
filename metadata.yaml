@@ -1,0 +1,6 @@
+name: astrbot_plugin_yayamb_notify
+display_name: YAYAMB 通知与指令桥接
+author: River_tao
+version: "1.0.0"
+desc: 接收 YAYAMB 平台 Webhook 推送到 QQ 群，并支持在群内或私聊通过 /yb (/yamb /yayamb) 绑定账号、查询状态与控制自己的 Bot
+repo: https://github.com/Catgirl-Education/astrbot_plugin_yayamb_notify
