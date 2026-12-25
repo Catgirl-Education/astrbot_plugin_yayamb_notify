@@ -481,7 +481,7 @@ class YayambNotifyPlugin(Star):
         token = str(binding["token"])
 
         if sub == "unbind":
-            await self._api_request("POST", "/api/v1/auth/revoke", token=token)
+            await self._api_request("POST", "/api/v1/auth/revoke", token=token, json_body={})
             self._bindings.pop(sender_id, None)
             self._save_bindings()
             yield event.plain_result("已解除当前 QQ 的 YAYAMB 绑定，并吊销本地令牌。")
@@ -569,7 +569,7 @@ class YayambNotifyPlugin(Star):
             label = _bot_label(target)
             if sub in ("start", "stop"):
                 c_status, c_res = await self._api_request(
-                    "POST", f"/api/v1/ctrl/{bot_id}/{sub}", token=token
+                    "POST", f"/api/v1/ctrl/{bot_id}/{sub}", token=token, json_body={}
                 )
                 if c_status != 200 or not c_res.get("ok"):
                     yield event.plain_result(f"操作失败：{c_res.get('message') or f'HTTP {c_status}'}")
