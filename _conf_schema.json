@@ -35,11 +35,17 @@
     "default": "",
     "hint": "与 YAYAMB 通知中心配置的 Authorization Bearer 密钥保持一致（强烈建议配置）"
   },
-  "default_notify_group": {
-    "description": "默认通知 QQ 群号",
+  "default_notify_umo": {
+    "description": "默认通知群 UMO（unified_msg_origin）",
     "type": "string",
     "default": "",
-    "hint": "YAYAMB 未指定群号时推送至此群；可先在群内执行 /yb bindgroup admin 自动采集会话 UMO"
+    "hint": "直接填写目标群的 UMO，例如 bot-2:GroupMessage:1098157223（在 AstrBot 里用 /sid 可查看）；填写后无需额外命令即可直接推送"
+  },
+  "default_notify_group": {
+    "description": "默认通知 QQ 群号（可选，配合已记录的群 UMO）",
+    "type": "string",
+    "default": "",
+    "hint": "当未填写 default_notify_umo 时，按群号匹配白名单群已自动采集的 UMO"
   },
   "admin_groups": {
     "description": "管理群白名单（QQ 群号列表）",

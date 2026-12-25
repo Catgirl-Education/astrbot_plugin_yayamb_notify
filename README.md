@@ -16,11 +16,11 @@
        - "127.0.0.1:8765:8765"
      ```
    - 插件配置中的 `yayamb_api_url` 填写 `http://host.docker.internal:3000`（按实际端口调整）。
-3. 在 AstrBot 插件配置面板设置 `webhook_secret`（与 YAYAMB 后台「QQ 通知中心」保持一致），并在目标 QQ 管理群里由 AstrBot 管理员发送一次：
-   ```
-   /yb bindgroup admin
-   ```
-   即可自动采集该群的 `unified_msg_origin` 并启用通知推送。
+3. 在 AstrBot 插件配置面板设置：
+   - `webhook_secret`（与 YAYAMB 后台「QQ 通知中心」保持一致）
+   - `default_notify_umo`（目标通知群 UMO，例如 `bot-2:GroupMessage:123456789`，可在群里用 AstrBot 自带 `/sid` 查看）
+   - `admin_groups`（允许响应指令的管理群 QQ 号列表）
+   即可立即启用通知推送与指令控制，未在白名单的群一律静默不响应。
 
 ## 指令列表
 
@@ -33,7 +33,6 @@
 - `/yb start <Bot名>` — 启动自己名下的 Bot
 - `/yb stop <Bot名>` — 停止自己名下的 Bot
 - `/yb say <Bot名> <消息或/命令>` — 让 Bot 在游戏内发言或执行命令（群聊自动拦截登录/改密/私聊类敏感命令）
-- `/yb bindgroup [admin|user]` — 仅 AstrBot 管理员可用，登记当前 QQ 群为管理群或普通用户群
 
 ## 安全说明
 

@@ -225,34 +225,22 @@ class YayambNotifyPlugin(Star):
         return str(self.config.get("yayamb_api_url") or "").strip().rstrip("/")
 
     def _admin_groups(self) -> set[str]:
-        cfg_list = {str(x).strip() for x in (self.config.get("admin_groups") or []) if str(x).strip()}
-        for gid, rec in self._groups.items():
-            if rec.get("role") == "admin":
-                cfg_list.add(str(gid))
-        return cfg_list
+        return {str(x).strip() for x in (self.config.get("admin_groups") or []) if str(x).strip()}
 
     def _user_groups(self) -> set[str]:
-        cfg_list = {str(x).strip() for x in (self.config.get("user_groups") or []) if str(x).strip()}
-        for gid, rec in self._groups.items():
-            if rec.get("role") == "user":
-                cfg_list.add(str(gid))
-        return cfg_list
+        return {str(x).strip() for x in (self.config.get("user_groups") or []) if str(x).strip()}
 
     def _is_group_allowed(self, group_id: str) -> bool:
         return group_id in self._admin_groups() or group_id in self._user_groups()
 
-    def _remember_group_umo(self, group_id: str, umo: str, role: str | None = None) -> None:
+    def _remember_group_umo(self, group_id: str, umo: str) -> None:
         if not group_id or not umo:
             return
         cur = self._groups.get(group_id, {})
-        next_role = role or cur.get("role") or (
-            "admin" if group_id in self._admin_groups() else "user"
-        )
-        if cur.get("umo") == umo and cur.get("role") == next_role:
+        if cur.get("umo") == umo:
             return
         self._groups[group_id] = {
             "umo": umo,
-            "role": next_role,
             "updated_at": int(time.time()),
         }
         self._save_groups()
@@ -291,21 +279,37 @@ class YayambNotifyPlugin(Star):
         return web.json_response({"ok": True, "groups": len(self._groups)})
 
     def _resolve_target_umo(self, requested_group_id: str | None) -> tuple[str | None, str | None]:
+        # 1. If payload explicitly requested a groupId, try cached UMO or build from default_notify_umo prefix
+        req_gid = str(requested_group_id).strip() if requested_group_id else ""
+        default_umo = str(self.config.get("default_notify_umo") or "").strip()
+
+        if req_gid:
+            rec = self._groups.get(req_gid)
+            if rec and rec.get("umo"):
+                return str(rec["umo"]), req_gid
+            if default_umo and default_umo.endswith(f":{req_gid}"):
+                return default_umo, req_gid
+            if default_umo and ":GroupMessage:" in default_umo:
+                prefix = default_umo.split(":GroupMessage:", 1)[0]
+                return f"{prefix}:GroupMessage:{req_gid}", req_gid
+
+        # 2. Direct default_notify_umo from config (works immediately without any chat command)
+        if default_umo:
+            gid = default_umo.rsplit(":", 1)[-1] if ":" in default_umo else default_umo
+            return default_umo, gid
+
+        # 3. Fallback to default_notify_group or first cached admin group
         candidates: list[str] = []
-        if requested_group_id:
-            candidates.append(str(requested_group_id).strip())
         default_gid = str(self.config.get("default_notify_group") or "").strip()
         if default_gid:
             candidates.append(default_gid)
-        for gid, rec in self._groups.items():
-            if rec.get("role") == "admin" and rec.get("umo"):
-                candidates.append(gid)
+        candidates.extend(sorted(self._admin_groups()))
 
         for gid in candidates:
             rec = self._groups.get(gid)
             if rec and rec.get("umo"):
                 return str(rec["umo"]), gid
-        return None, (candidates[0] if candidates else None)
+        return None, (req_gid or (candidates[0] if candidates else None))
 
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         secret = str(self.config.get("webhook_secret") or "").strip()
@@ -333,8 +337,8 @@ class YayambNotifyPlugin(Star):
                 {
                     "ok": False,
                     "message": (
-                        f"尚未采集目标群（{resolved_gid or '默认群'}）的会话 UMO，"
-                        "请管理员在目标 QQ 群发送一次 /yb bindgroup admin"
+                        f"尚未配置目标群（{resolved_gid or '默认群'}）的 UMO，"
+                        "请在 AstrBot 插件配置中填写 default_notify_umo"
                     ),
                 },
                 status=400,
@@ -408,8 +412,7 @@ class YayambNotifyPlugin(Star):
             "• /yb list — 查看 Bot 在线状态列表（别名 status）\n"
             "• /yb start <Bot名> — 启动自己的 Bot\n"
             "• /yb stop <Bot名> — 停止自己的 Bot\n"
-            "• /yb say <Bot名> <内容> — 让 Bot 发言或执行 /命令\n"
-            "• /yb bindgroup [admin|user] — [管理员] 登记当前群并采集通知通道"
+            "• /yb say <Bot名> <内容> — 让 Bot 发言或执行 /命令"
         )
 
     @filter.command("yb", alias={"yamb", "yayamb"})
@@ -417,24 +420,8 @@ class YayambNotifyPlugin(Star):
         group_id = str(event.get_group_id() or "").strip()
         sender_id = str(event.get_sender_id() or "").strip()
         is_private = not group_id
-        tokens = parse_yb_command(event.message_str or "")
-        sub = tokens[0].lower() if tokens else "help"
 
-        # 管理员登记群指令允许在任意群内由 AstrBot 管理员执行
-        if sub == "bindgroup":
-            if not event.is_admin():
-                yield event.plain_result("仅 AstrBot 管理员可执行此指令。")
-                return
-            if is_private:
-                yield event.plain_result("请在需要接收通知或开放指令的 QQ 群内执行 /yb bindgroup [admin|user]。")
-                return
-            role = tokens[1].lower() if len(tokens) >= 2 and tokens[1].lower() in ("admin", "user") else "admin"
-            self._remember_group_umo(group_id, event.unified_msg_origin, role=role)
-            role_label = "管理群（默认接收平台通知）" if role == "admin" else "普通用户群"
-            yield event.plain_result(f"已登记本群（{group_id}）为{role_label}，通知通道 UMO 已就绪。")
-            return
-
-        # 会话白名单检查
+        # 严格会话白名单：未在白名单的群一律静默不响应
         if is_private:
             if not bool(self.config.get("allow_private_chat", True)):
                 return
@@ -442,6 +429,9 @@ class YayambNotifyPlugin(Star):
             if not self._is_group_allowed(group_id):
                 return
             self._remember_group_umo(group_id, event.unified_msg_origin)
+
+        tokens = parse_yb_command(event.message_str or "")
+        sub = tokens[0].lower() if tokens else "help"
 
         if sub in ("help", "?", "帮助"):
             yield event.plain_result(self._help_text())
