@@ -495,7 +495,9 @@ class YayambNotifyPlugin(Star):
             if status != 200 or not res.get("ok"):
                 yield event.plain_result(f"查询失败：{res.get('message') or f'HTTP {status}'}")
                 return
-            user = (res.get("data") or {}).get("user") or {}
+            user = res.get("data") or {}
+            if isinstance(user.get("user"), dict):
+                user = user["user"]
             name = user.get("nickname") or user.get("username") or "未知"
             role = "管理员" if user.get("isAdmin") else "普通用户"
             yield event.plain_result(f"当前已绑定 YAYAMB 账号：{name}（{role}）")
@@ -519,7 +521,7 @@ class YayambNotifyPlugin(Star):
             for b in bots[:20]:
                 st = (b.get("state") or {}).get("status", "offline")
                 st_label = STATUS_LABELS.get(st, st)
-                tag = " [公共]" if b.get("isPublic") and not b.get("canControl") else ""
+                tag = " [公共]" if b.get("isPublic") and not b.get("canManage") else ""
                 lines.append(f"• {_bot_label(b)}{tag}：{st_label}")
             if len(bots) > 20:
                 lines.append(f"… 共 {len(bots)} 只 Bot")
@@ -557,7 +559,7 @@ class YayambNotifyPlugin(Star):
                 return
 
             all_bots = (list_res.get("data") or {}).get("bots") or []
-            controllable = [b for b in all_bots if b.get("canControl")]
+            controllable = [b for b in all_bots if b.get("canManage", True)]
             target, err = match_bot(controllable, bot_query)
             if err or not target:
                 yield event.plain_result(err or "未找到可控制的 Bot")
