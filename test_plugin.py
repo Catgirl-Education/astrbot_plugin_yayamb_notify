@@ -1,9 +1,11 @@
 import unittest
 from main import (
     extract_say_payload,
+    format_position,
     is_sensitive_chat_command,
     match_bot,
     parse_yb_command,
+    sort_bots_for_display,
     verify_bearer_secret,
 )
 
@@ -56,6 +58,17 @@ class TestYayambAstrBotHelpers(unittest.TestCase):
         bot3, err3 = match_bot(bots, "nonexistent")
         self.assertIsNone(bot3)
         self.assertIn("未找到", err3)
+
+    def test_sort_and_format_position(self):
+        bots = [
+            {"id": "1", "mcUsername": "Beta", "state": {"status": "offline"}, "canManage": True},
+            {"id": "2", "mcUsername": "Zeta", "state": {"status": "online"}, "canManage": True},
+            {"id": "3", "mcUsername": "Alpha", "state": {"status": "online"}, "canManage": True},
+        ]
+        ordered = sort_bots_for_display(bots)
+        self.assertEqual([b["mcUsername"] for b in ordered], ["Alpha", "Zeta", "Beta"])
+        self.assertEqual(format_position({"x": 12.6, "y": 64.1, "z": -88.9}), "(13, 64, -89)")
+        self.assertEqual(format_position(None), "")
 
 
 if __name__ == "__main__":

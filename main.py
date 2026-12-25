@@ -63,6 +63,41 @@ STATUS_LABELS = {
     "error": "🔴 异常",
 }
 
+STATUS_SORT_ORDER = {
+    "online": 0,
+    "connecting": 1,
+    "reconnecting": 2,
+    "authorizing": 3,
+    "error": 4,
+    "offline": 5,
+}
+
+LIST_CACHE_TTL_SEC = 600
+
+
+def sort_bots_for_display(bots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort Bots with online first, then active/connecting, then offline, alphabetically."""
+    return sorted(
+        bots,
+        key=lambda b: (
+            STATUS_SORT_ORDER.get((b.get("state") or {}).get("status", "offline"), 9),
+            0 if b.get("canManage") else 1,
+            _bot_label(b).lower(),
+        ),
+    )
+
+
+def format_position(pos: dict[str, Any] | None) -> str:
+    if not isinstance(pos, dict):
+        return ""
+    x, y, z = pos.get("x"), pos.get("y"), pos.get("z")
+    if x is None or y is None or z is None:
+        return ""
+    try:
+        return f"({int(round(float(x)))}, {int(round(float(y)))}, {int(round(float(z)))})"
+    except (TypeError, ValueError):
+        return ""
+
 
 def parse_yb_command(message_str: str) -> list[str]:
     """Strip leading /yb, /yamb, or /yayamb command prefix and return remaining tokens."""
@@ -160,6 +195,7 @@ class YayambNotifyPlugin(Star):
         self._bindings: dict[str, dict[str, Any]] = self._load_json(self.bindings_path)
         self._groups: dict[str, dict[str, Any]] = self._load_json(self.groups_path)
         self._cooldowns: dict[str, float] = {}
+        self._list_cache: dict[str, tuple[float, list[str]]] = {}
 
         self._http_session: aiohttp.ClientSession | None = None
         self._webhook_runner: web.AppRunner | None = None
@@ -409,11 +445,118 @@ class YayambNotifyPlugin(Star):
             "• /yb bind <6位配对码> — 绑定个人 YAYAMB 账号\n"
             "• /yb unbind — 解除绑定并吊销本地令牌\n"
             "• /yb whoami — 查看当前绑定的平台账号\n"
-            "• /yb list — 查看 Bot 在线状态列表（别名 status）\n"
-            "• /yb start <Bot名> — 启动自己的 Bot\n"
-            "• /yb stop <Bot名> — 停止自己的 Bot\n"
-            "• /yb say <Bot名> <内容> — 让 Bot 发言或执行 /命令"
+            "• /yb list — 查看全部 Bot 状态并生成序号（别名 status）\n"
+            "• /yb olist — 仅查看在线 Bot 并生成序号（别名 ol）\n"
+            "• /yb info [序号/Bot名] — 查看单只 Bot 详情（坐标/血量/插件）\n"
+            "• /yb start [序号/Bot名] — 启动 Bot 并返回上线结果\n"
+            "• /yb stop [序号/Bot名] — 停止 Bot 并确认离线\n"
+            "• /yb restart [序号/Bot名] — 一键重启 Bot\n"
+            "• /yb say <序号/Bot名> <内容> — 发送消息或 /命令并带回游戏回执\n"
+            "提示：序号来自最近一次 /yb list 或 /yb olist（10 分钟有效）；名下仅 1 只 Bot 时可省略名称。"
         )
+
+    def _resolve_bot_target(
+        self,
+        sender_id: str,
+        candidates: list[dict[str, Any]],
+        query: str | None,
+        require_manage: bool = True,
+    ) -> tuple[dict[str, Any] | None, str | None, str]:
+        """Resolve a Bot by index (from user's recent list), name/prefix, or sole-bot default."""
+        pool = [b for b in candidates if b.get("canManage", True)] if require_manage else candidates
+        if not query:
+            if len(pool) == 1:
+                return pool[0], None, ""
+            if len(pool) == 0:
+                return None, "当前没有可操作的 Bot。", ""
+            return None, "你名下有多只 Bot，请指定序号或名称（先发 /yb list 查看序号）。", ""
+
+        q = query.strip()
+        if re.fullmatch(r"\d+", q):
+            idx = int(q)
+            cached = self._list_cache.get(sender_id)
+            if not cached or time.monotonic() - cached[0] > LIST_CACHE_TTL_SEC:
+                return None, "编号已过期或尚未查看列表，请先发送 /yb list 或 /yb olist 刷新编号。", ""
+            ids = cached[1]
+            if idx < 1 or idx > len(ids):
+                return None, f"编号超出范围（当前列表共 {len(ids)} 只 Bot）。", ""
+            target_id = ids[idx - 1]
+            found = next((b for b in candidates if b.get("id") == target_id), None)
+            if not found:
+                return None, f"编号 [{idx}] 对应的 Bot 已不存在，请重新 /yb list。", ""
+            if require_manage and not found.get("canManage", True):
+                return None, f"无权操作 [{idx}] {_bot_label(found)}（仅号主或管理员可控）。", ""
+            return found, None, f"[{idx}] "
+
+        bot, err = match_bot(pool, q)
+        return bot, err, ""
+
+    async def _wait_for_bot_status(
+        self,
+        bot_id: str,
+        token: str,
+        desired_statuses: set[str],
+        timeout_sec: float,
+    ) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout_sec
+        latest: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.8)
+            st, res = await self._api_request("GET", f"/api/v1/bots/{bot_id}", token=token)
+            if st != 200 or not res.get("ok"):
+                continue
+            bot_data = res.get("data")
+            if not isinstance(bot_data, dict):
+                continue
+            latest = bot_data
+            cur_status = (bot_data.get("state") or {}).get("status", "offline")
+            if cur_status in desired_statuses or cur_status == "error":
+                return bot_data
+        return latest
+
+    async def _fetch_recent_chat_replies(
+        self,
+        bot_id: str,
+        token: str,
+        since_epoch: float,
+        sent_text: str,
+    ) -> list[str]:
+        st, res = await self._api_request(
+            "GET", f"/api/events?botId={bot_id}&kind=chat", token=token
+        )
+        if st != 200:
+            return []
+        events = res.get("events")
+        if not isinstance(events, list):
+            return []
+        replies: list[str] = []
+        sent_norm = sent_text.strip()
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            chat_meta = ev.get("chat") if isinstance(ev.get("chat"), dict) else {}
+            if chat_meta.get("channel") == "actionbar":
+                continue
+            if chat_meta.get("direction") == "outgoing":
+                continue
+            at_str = str(ev.get("at") or "")
+            if at_str:
+                try:
+                    # Parse ISO-8601 timestamp (Z or +00:00)
+                    from datetime import datetime
+
+                    ev_ts = datetime.fromisoformat(at_str.replace("Z", "+00:00")).timestamp()
+                    if ev_ts < since_epoch - 0.5:
+                        continue
+                except Exception:
+                    pass
+            msg = str(ev.get("message") or "").strip()
+            if not msg or msg == sent_norm:
+                continue
+            replies.append(msg)
+        # /api/events returns newest-first; reverse so replies read chronologically, cap to 5 lines
+        replies.reverse()
+        return replies[-5:]
 
     @filter.command("yb", alias={"yamb", "yayamb"})
     async def handle_yb(self, event: AstrMessageEvent):
@@ -510,7 +653,10 @@ class YayambNotifyPlugin(Star):
             yield event.plain_result(f"当前已绑定 YAYAMB 账号：{name}（{role}）")
             return
 
-        if sub in ("list", "status", "ls"):
+        if sub in ("list", "status", "ls", "olist", "ol"):
+            online_only = sub in ("olist", "ol") or (
+                len(tokens) >= 2 and tokens[1].lower() in ("online", "on", "o")
+            )
             status, res = await self._api_request("GET", "/api/v1/bots", token=token)
             if status == 401:
                 yield event.plain_result("令牌已失效，请重新 /yb bind <6位配对码>。")
@@ -519,38 +665,105 @@ class YayambNotifyPlugin(Star):
                 yield event.plain_result(f"查询失败：{res.get('message') or f'HTTP {status}'}")
                 return
             data = res.get("data") or {}
-            bots = data.get("bots") or []
+            all_bots = sort_bots_for_display(data.get("bots") or [])
             runner_ok = data.get("runnerConnected", False)
-            if not bots:
+            if not all_bots:
                 yield event.plain_result("当前没有可查看的 Bot。")
                 return
-            lines = [f"YAYAMB Bot 状态（运行端：{'已连接' if runner_ok else '离线'}）："]
-            for b in bots[:20]:
+
+            online_count = sum(
+                1 for b in all_bots if (b.get("state") or {}).get("status") == "online"
+            )
+            shown = (
+                [
+                    b
+                    for b in all_bots
+                    if (b.get("state") or {}).get("status")
+                    in ("online", "connecting", "reconnecting", "authorizing")
+                ]
+                if online_only
+                else all_bots
+            )
+            if not shown:
+                yield event.plain_result(
+                    f"当前没有在线的 Bot（共 {len(all_bots)} 只离线 · 运行端：{'已连接' if runner_ok else '离线'}）。"
+                )
+                return
+
+            shown_capped = shown[:25]
+            self._list_cache[sender_id] = (time.monotonic(), [str(b["id"]) for b in shown_capped])
+
+            title = "在线 Bot" if online_only else "Bot 状态"
+            header = (
+                f"📋 YAYAMB {title}（🟢 {online_count} / 共 {len(all_bots)} · "
+                f"运行端：{'已连接' if runner_ok else '离线'}）"
+            )
+            lines = [header]
+            for idx, b in enumerate(shown_capped, start=1):
                 st = (b.get("state") or {}).get("status", "offline")
                 st_label = STATUS_LABELS.get(st, st)
                 tag = " [公共]" if b.get("isPublic") and not b.get("canManage") else ""
-                lines.append(f"• {_bot_label(b)}{tag}：{st_label}")
-            if len(bots) > 20:
-                lines.append(f"… 共 {len(bots)} 只 Bot")
+                lines.append(f"[{idx}] {_bot_label(b)}{tag} · {st_label}")
+            if len(shown) > len(shown_capped):
+                lines.append(f"… 仅展示前 {len(shown_capped)} 只（共 {len(shown)} 只）")
+            lines.append("💡 可直接用序号操作，例如：/yb info 1、/yb stop 1、/yb say 1 /tps")
             yield event.plain_result("\n".join(lines))
             return
 
-        if sub in ("start", "stop", "say", "chat"):
+        if sub == "info":
+            status, list_res = await self._api_request("GET", "/api/v1/bots", token=token)
+            if status == 401:
+                yield event.plain_result("令牌已失效，请重新 /yb bind <6位配对码>。")
+                return
+            if status != 200 or not list_res.get("ok"):
+                yield event.plain_result(
+                    f"获取 Bot 列表失败：{list_res.get('message') or f'HTTP {status}'}"
+                )
+                return
+            all_bots = (list_res.get("data") or {}).get("bots") or []
+            query = tokens[1] if len(tokens) >= 2 else None
+            target, err, idx_prefix = self._resolve_bot_target(
+                sender_id, all_bots, query, require_manage=False
+            )
+            if err or not target:
+                yield event.plain_result(err or "未找到目标 Bot")
+                return
+            d_status, d_res = await self._api_request(
+                "GET", f"/api/v1/bots/{target['id']}", token=token
+            )
+            detail = d_res.get("data") if (d_status == 200 and d_res.get("ok")) else target
+            st_obj = detail.get("state") or {}
+            st = st_obj.get("status", "offline")
+            lines = [
+                f"🤖 {idx_prefix}{_bot_label(detail)}",
+                f"状态：{STATUS_LABELS.get(st, st)} · 号主：{detail.get('ownerName') or '未知'}",
+            ]
+            pos_str = format_position(st_obj.get("position"))
+            if pos_str:
+                lines.append(f"坐标：{pos_str}")
+            hp = st_obj.get("health")
+            food = st_obj.get("food")
+            if hp is not None or food is not None:
+                lines.append(f"生命：{hp if hp is not None else '-'} · 饥饿：{food if food is not None else '-'}")
+            plugins = detail.get("plugins") or []
+            if plugins:
+                lines.append(f"插件：{', '.join(str(p) for p in plugins)}")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if sub in ("start", "stop", "restart", "say", "chat"):
             remain = self._check_cooldown(sender_id)
             if remain > 0:
                 yield event.plain_result(f"操作太频繁，请 {remain} 秒后再试。")
                 return
 
-            if sub in ("start", "stop"):
-                if len(tokens) < 2:
-                    yield event.plain_result(f"用法：/yb {sub} <Bot名>")
-                    return
-                bot_query = tokens[1]
+            if sub in ("start", "stop", "restart"):
+                bot_query: str | None = tokens[1] if len(tokens) >= 2 else None
                 chat_text = ""
             else:
                 parsed = extract_say_payload(event.message_str or "")
                 if not parsed:
-                    yield event.plain_result("用法：/yb say <Bot名> <消息或/命令>")
+                    yield event.plain_result("用法：/yb say <序号/Bot名> <消息或/命令>")
                     return
                 bot_query, chat_text = parsed
                 if not is_private and is_sensitive_chat_command(chat_text):
@@ -566,33 +779,112 @@ class YayambNotifyPlugin(Star):
                 return
 
             all_bots = (list_res.get("data") or {}).get("bots") or []
-            controllable = [b for b in all_bots if b.get("canManage", True)]
-            target, err = match_bot(controllable, bot_query)
+            target, err, idx_prefix = self._resolve_bot_target(
+                sender_id, all_bots, bot_query, require_manage=True
+            )
             if err or not target:
                 yield event.plain_result(err or "未找到可控制的 Bot")
                 return
 
-            bot_id = target["id"]
-            label = _bot_label(target)
-            if sub in ("start", "stop"):
+            bot_id = str(target["id"])
+            label = f"{idx_prefix}{_bot_label(target)}"
+
+            if sub == "stop":
+                t0 = time.monotonic()
                 c_status, c_res = await self._api_request(
-                    "POST", f"/api/v1/ctrl/{bot_id}/{sub}", token=token, json_body={}
+                    "POST", f"/api/v1/ctrl/{bot_id}/stop", token=token, json_body={}
                 )
                 if c_status != 200 or not c_res.get("ok"):
-                    yield event.plain_result(f"操作失败：{c_res.get('message') or f'HTTP {c_status}'}")
+                    yield event.plain_result(f"❌ 停止失败：{c_res.get('message') or f'HTTP {c_status}'}")
                     return
-                yield event.plain_result(f"已向 {label} 发送{'启动' if sub == 'start' else '停止'}指令。")
+                final_bot = await self._wait_for_bot_status(bot_id, token, {"offline"}, timeout_sec=6.0)
+                final_st = ((final_bot or {}).get("state") or {}).get("status", "offline")
+                elapsed = time.monotonic() - t0
+                if final_st == "offline":
+                    yield event.plain_result(f"✅ {label} 已停止下线（{elapsed:.1f}s）。")
+                else:
+                    yield event.plain_result(
+                        f"⏳ 已发送停止指令给 {label}，当前状态：{STATUS_LABELS.get(final_st, final_st)}。"
+                    )
+                return
+
+            if sub == "start":
+                t0 = time.monotonic()
+                c_status, c_res = await self._api_request(
+                    "POST", f"/api/v1/ctrl/{bot_id}/start", token=token, json_body={}
+                )
+                if c_status != 200 or not c_res.get("ok"):
+                    yield event.plain_result(f"❌ 启动失败：{c_res.get('message') or f'HTTP {c_status}'}")
+                    return
+                final_bot = await self._wait_for_bot_status(bot_id, token, {"online"}, timeout_sec=10.0)
+                st_obj = (final_bot or {}).get("state") or {}
+                final_st = st_obj.get("status", "connecting")
+                elapsed = time.monotonic() - t0
+                if final_st == "online":
+                    pos_str = format_position(st_obj.get("position"))
+                    extra = f"，坐标 {pos_str}" if pos_str else ""
+                    yield event.plain_result(f"🟢 {label} 已成功上线（{elapsed:.1f}s{extra}）。")
+                elif final_st == "error":
+                    yield event.plain_result(f"🔴 {label} 启动异常，请到网页端查看详细日志。")
+                else:
+                    yield event.plain_result(
+                        f"⏳ {label} 正在连接中（当前：{STATUS_LABELS.get(final_st, final_st)}），可稍后 /yb info 查看。"
+                    )
+                return
+
+            if sub == "restart":
+                t0 = time.monotonic()
+                s1, r1 = await self._api_request(
+                    "POST", f"/api/v1/ctrl/{bot_id}/stop", token=token, json_body={}
+                )
+                if s1 != 200 or not r1.get("ok"):
+                    yield event.plain_result(f"❌ 重启失败（停止阶段）：{r1.get('message') or f'HTTP {s1}'}")
+                    return
+                await self._wait_for_bot_status(bot_id, token, {"offline"}, timeout_sec=6.0)
+                s2, r2 = await self._api_request(
+                    "POST", f"/api/v1/ctrl/{bot_id}/start", token=token, json_body={}
+                )
+                if s2 != 200 or not r2.get("ok"):
+                    yield event.plain_result(f"❌ 重启失败（启动阶段）：{r2.get('message') or f'HTTP {s2}'}")
+                    return
+                final_bot = await self._wait_for_bot_status(bot_id, token, {"online"}, timeout_sec=10.0)
+                st_obj = (final_bot or {}).get("state") or {}
+                final_st = st_obj.get("status", "connecting")
+                elapsed = time.monotonic() - t0
+                if final_st == "online":
+                    pos_str = format_position(st_obj.get("position"))
+                    extra = f"，坐标 {pos_str}" if pos_str else ""
+                    yield event.plain_result(f"🟢 {label} 重启完成并已上线（{elapsed:.1f}s{extra}）。")
+                elif final_st == "error":
+                    yield event.plain_result(f"🔴 {label} 重启后连接异常，请到网页端查看日志。")
+                else:
+                    yield event.plain_result(
+                        f"⏳ {label} 已重启并正在连接中（当前：{STATUS_LABELS.get(final_st, final_st)}）。"
+                    )
+                return
+
+            # say / chat
+            sent_epoch = time.time()
+            c_status, c_res = await self._api_request(
+                "POST",
+                f"/api/v1/ctrl/{bot_id}/chat",
+                token=token,
+                json_body={"text": chat_text},
+            )
+            if c_status != 200 or not c_res.get("ok"):
+                yield event.plain_result(f"❌ 发送失败：{c_res.get('message') or f'HTTP {c_status}'}")
+                return
+            await asyncio.sleep(1.5)
+            replies = await self._fetch_recent_chat_replies(bot_id, token, sent_epoch, chat_text)
+            if replies:
+                echo_lines = "\n".join(f"• {line}" for line in replies)
+                yield event.plain_result(
+                    f"✅ 已让 {label} 执行：{chat_text}\n📨 服务器回执：\n{echo_lines}"
+                )
             else:
-                c_status, c_res = await self._api_request(
-                    "POST",
-                    f"/api/v1/ctrl/{bot_id}/chat",
-                    token=token,
-                    json_body={"text": chat_text},
+                yield event.plain_result(
+                    f"✅ 已让 {label} 发送：{chat_text}\n（1.5 秒内未收到新的服务器聊天回执）"
                 )
-                if c_status != 200 or not c_res.get("ok"):
-                    yield event.plain_result(f"发送失败：{c_res.get('message') or f'HTTP {c_status}'}")
-                    return
-                yield event.plain_result(f"已让 {label} 发送消息。")
             return
 
         yield event.plain_result(f"未知子指令「{sub}」。\n{self._help_text()}")
