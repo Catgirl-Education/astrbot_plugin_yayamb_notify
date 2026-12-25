@@ -421,12 +421,14 @@ class YayambNotifyPlugin(Star):
         sender_id = str(event.get_sender_id() or "").strip()
         is_private = not group_id
 
-        # 严格会话白名单：未在白名单的群一律静默不响应
+        # 严格会话白名单：未在白名单的群一律静默不响应，并阻止穿透给 LLM
         if is_private:
             if not bool(self.config.get("allow_private_chat", True)):
+                event.stop_event()
                 return
         else:
             if not self._is_group_allowed(group_id):
+                event.stop_event()
                 return
             self._remember_group_umo(group_id, event.unified_msg_origin)
 
@@ -458,6 +460,11 @@ class YayambNotifyPlugin(Star):
             if not token:
                 yield event.plain_result("绑定失败：后端未返回有效令牌")
                 return
+            old_binding = self._bindings.get(sender_id)
+            if old_binding and old_binding.get("token"):
+                await self._api_request(
+                    "POST", "/api/v1/auth/revoke", token=str(old_binding["token"]), json_body={}
+                )
             self._bindings[sender_id] = {
                 "token": token,
                 "token_prefix": data.get("tokenPrefix", ""),
